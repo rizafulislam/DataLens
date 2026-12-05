@@ -40,9 +40,14 @@ def _unique_names(names):
     return out
 
 
-def _junk_mask(df: pd.DataFrame) -> list:
-    """Empty columns that have no header name (e.g. a trailing comma on every line). They only add noise."""
-    return [str(c).startswith("Unnamed:") and bool(df.iloc[:, i].isna().all()) for i, c in enumerate(df.columns)]
+def _drop_unlabelled_empty(df, header, notes):
+    """Use original header positions, before pandas assigns placeholder names."""
+    empty = [i for i in range(df.shape[1])
+             if (i >= len(header) or not str(header[i]).strip()) and df.iloc[:, i].isna().all()]
+    if empty and len(empty) < df.shape[1]:
+        notes.append(f"{len(empty)} empty column(s) without a header name were ignored.")
+        return df.drop(columns=df.columns[empty])
+    return df
 
 
 def _is_number(text) -> bool:
@@ -82,9 +87,6 @@ def refine_types(df: pd.DataFrame) -> pd.DataFrame:
     """Tidy column names and turn text columns into numbers / dates where they clearly are."""
     df = df.copy()
     df.columns = _unique_names(df.columns)
-    junk = _junk_mask(df)
-    if any(junk) and not all(junk):
-        df = df.loc[:, [not j for j in junk]]  # named empty columns stay, so they count as missing data
     for col in df.columns:
         s = df[col]
         if pd.api.types.is_bool_dtype(s) or pd.api.types.is_numeric_dtype(s):
@@ -169,38 +171,30 @@ def _load_text(data: bytes, ext: str):
     notes = []
     head = data[:200_000].decode("utf-8", errors="ignore")
     sep = "\t" if ext == "tsv" else _sniff_separator(head)
-    df, last_err = None, None
     kw = {"engine": "python"} if sep == r"\s+" else {"engine": "c", "low_memory": False}
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
+            # Reading the header as a record makes the parser check the first data
+            # row's width. Otherwise pandas may turn an extra field into an index.
+            preview = pd.read_csv(io.BytesIO(data), sep=sep, encoding=enc, header=None,
+                                  nrows=2, dtype=str, na_filter=False, **kw)
+            header = preview.iloc[0].tolist()
+            header_row = None if all(_is_number(value) for value in header) else 0
+            dtypes = _leading_zero_dtypes(data, sep, enc, kw, header=header_row)
             df = pd.read_csv(io.BytesIO(data), sep=sep, encoding=enc,
-                             dtype=_leading_zero_dtypes(data, sep, enc, kw) or None, **kw)
-            used_enc = enc
+                             header=header_row, dtype=dtypes or None, **kw)
             break
-        except UnicodeDecodeError as e:
-            last_err = e
-        except Exception as e:  # parser problems: retry with the forgiving engine
-            last_err = e
-            if _bad_row_error(e):
-                raise _bad_row_error(e) from None
-            try:
-                df = pd.read_csv(io.BytesIO(data), sep=None, encoding=enc, engine="python")
-                used_enc = enc
-                break
-            except Exception as e2:
-                last_err = e2
-                if _bad_row_error(e2):
-                    raise _bad_row_error(e2) from None
-    if df is None:
-        raise ValueError(f"Could not read this text file ({last_err})")
-    if len(df.columns) and all(_is_number(c) for c in df.columns):
-        try:
-            df = pd.read_csv(io.BytesIO(data), sep=sep, encoding=used_enc, header=None,
-                             dtype=_leading_zero_dtypes(data, sep, used_enc, kw, header=None) or None, **kw)
-        except Exception as e:
-            raise (_bad_row_error(e) or e) from None
+        except UnicodeDecodeError:
+            continue
+        except pd.errors.ParserError as err:
+            raise (_bad_row_error(err) or err) from None
+    else:
+        raise ValueError("Could not decode this text file.")
+    if header_row is None:
         df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
         notes.append("No header row was found, so columns were named col_1, col_2, ...")
+    else:
+        df = _drop_unlabelled_empty(df, header, notes)
     shown = {",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe", r"\s+": "whitespace"}[sep]
     notes.append(f"Read as {shown}-separated text.")
     return {"data": df}, notes
@@ -479,9 +473,19 @@ def load_file(name: str, data: bytes):
     if ext in ("csv", "tsv", "txt", "dat"):
         tables, notes = _load_text(data, ext)
     elif ext in ("xlsx", "xlsm", "xls"):
-        sheets = pd.read_excel(io.BytesIO(data), sheet_name=None)
-        tables = {str(k): v for k, v in sheets.items() if v.shape[0] and v.shape[1]}
-        notes = [f"Workbook with {len(tables)} non-empty sheet(s)."] if len(tables) != 1 else []
+        tables, notes = {}, []
+        with pd.ExcelFile(io.BytesIO(data)) as book:
+            for name in book.sheet_names:
+                sheet = pd.read_excel(book, sheet_name=name)
+                if sheet.empty:
+                    continue
+                if any(str(c).startswith("Unnamed:") for c in sheet.columns):
+                    raw = pd.read_excel(book, sheet_name=name, header=None, nrows=1, na_filter=False)
+                    header = raw.iloc[0].tolist() if len(raw) else []
+                    sheet = _drop_unlabelled_empty(sheet, header, notes)
+                tables[name] = sheet
+        if len(tables) != 1:
+            notes.append(f"Workbook with {len(tables)} non-empty sheet(s).")
     elif ext in ("json", "jsonl", "ndjson"):
         tables, notes = _load_json(data, ext)
     elif ext == "mat":
@@ -504,9 +508,6 @@ def load_file(name: str, data: bytes):
     for k, df in tables.items():
         if df is None or df.shape[1] == 0:
             continue
-        junk = _junk_mask(df)
-        if any(junk) and not all(junk):
-            notes.append(f"{sum(junk)} empty column(s) without a header name were ignored.")
         df = refine_types(df.reset_index(drop=True))
         if df.shape[0] and df.shape[1]:
             clean[k] = df
