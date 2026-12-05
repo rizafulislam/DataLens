@@ -1,0 +1,14 @@
+# Normalise line endings, but keep the Windows launcher in CRLF so it also works after a clone on any system.
+* text=auto
+*.bat text eol=crlf
+
+# Never touch binary data files.
+*.mat binary
+*.parquet binary
+*.feather binary
+*.npy binary
+*.npz binary
+*.h5 binary
+*.hdf5 binary
+*.xlsx binary
+*.xls binary
