@@ -1,5 +1,5 @@
 # DataLens
-[![CI](https://github.com/rizafulislam/DataLens/actions/workflows/WORKFLOW_FILE.yml/badge.svg)](https://github.com/rizafulislam/DataLens/actions/workflows/test.yml)
+[![CI](https://github.com/rizafulislam/DataLens/actions/workflows/test.yml/badge.svg)](https://github.com/rizafulislam/DataLens/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
